@@ -85,7 +85,7 @@ for _, v in ipairs(THEME_NAMES) do protect(v) end
 for _, lang in ipairs(LANGS) do protect(lang.name) end
 for _, v in ipairs({
     "Cursedsaken — Forsaken", "Cursedsaken", "Forsaken", "CursedSaken",
-    "Lzzsnz", "UI", "ESP", "HP", "STM", "HTTP", "HTTPS", "API", "ID",
+    "Lzzsnz", "UI", "HP", "STM", "HTTP", "HTTPS", "API", "ID",
     "URL", "MP3", "JSON", "Lua", "Roblox", "RGB", "ms", "m/s", "ms",
     "OK", "N/A", "version 1.7",
 }) do protect(v) end
@@ -130,14 +130,16 @@ end
 local function getCatalog(code)
     code = code or "en"
     local cache = SHARED.CursedI18N_Catalogs
-    if cache[code] then return cache[code] end
+    if cache[code] and next(cache[code]) ~= nil then return cache[code] end
     local result = {}
     local raw = httpGet(BASE_URL .. "translations/" .. code .. ".json")
     if raw then
         local ok, parsed = pcall(HttpService.JSONDecode, HttpService, raw)
         if ok and type(parsed) == "table" then result = parsed end
     end
-    cache[code] = result
+    -- Do not cache an empty failure/404: a later language selection can retry
+    -- after a transient network problem or after the catalog has been published.
+    if next(result) ~= nil then cache[code] = result end
     return result
 end
 
@@ -184,7 +186,19 @@ end
 ----------------------------------------------------------------------
 local function translateText(text, ...)
     if type(text) ~= "string" then return text end
-    local out = state.enabled and (state.catalog[text] or text) or text
+    local out = text
+    if state.enabled then
+        out = state.catalog[text] or text
+        if out == text then
+            -- Mini7 adds layout padding (for example, three spaces before a button
+            -- label). Translate the visible text while keeping that padding intact.
+            local leading, core, trailing = text:match("^(%s*)(.-)(%s*)$")
+            if core and core ~= "" and core ~= text then
+                local translated = state.catalog[core]
+                if translated then out = leading .. translated .. trailing end
+            end
+        end
+    end
     if select("#", ...) > 0 then
         local ok, formatted = pcall(string.format, out, ...)
         return ok and formatted or out
@@ -205,23 +219,22 @@ end
 
 local function rebuildReverse()
     state.reverse = {}
-    for en in pairs(getCatalog("en")) do state.reverse[en] = en end
+    -- Source keys are the keys of the selected locale catalog, so we can build
+    -- both directions from that one file instead of downloading English too.
     for en, tr in pairs(state.catalog) do
+        state.reverse[en] = en
         if type(tr) == "string" then state.reverse[tr] = en end
     end
 end
 
 local function getRoots()
-    local roots, seen = {}, {}
-    local function add(root)
-        if root and not seen[root] then seen[root] = true table.insert(roots, root) end
-    end
-    if gethui then pcall(function() add(gethui()) end) end
-    add(CoreGui)
-    pcall(function()
-        local lp = Players.LocalPlayer
-        if lp then add(lp:FindFirstChildOfClass("PlayerGui")) end
-    end)
+    -- Never scan all of CoreGui/PlayerGui: other Roblox/game interfaces may contain
+    -- matching English words. Only this script's own Mini7 ScreenGui is in scope.
+    local roots = {}
+    local win = state.window
+    local root
+    pcall(function() root = win and (win.UI or win.ScreenGui) end)
+    if root then table.insert(roots, root) end
     return roots
 end
 
@@ -231,7 +244,7 @@ local function traverseTextObjects(fn)
         if ok and type(descendants) == "table" then
             for _, obj in ipairs(descendants) do
                 local isText = false
-                pcall(function() isText = obj:IsA("TextLabel") or obj:IsA("TextButton") end)
+                pcall(function() isText = obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") end)
                 if isText then
                     local noRefresh = false
                     pcall(function() noRefresh = obj:GetAttribute("__i18n_no_refresh") == true end)
@@ -243,39 +256,45 @@ local function traverseTextObjects(fn)
 end
 
 local function applyRTL()
-    local info = LANGS_BY_CODE[state.lang]
-    local rtl = info and info.rtl or false
+    -- Preserve authored layout. Roblox shapes Arabic glyphs automatically; changing
+    -- alignment across CoreGui/PlayerGui makes the entire game UI jump to the right.
+    -- If an older runtime already flipped alignment, restore each object's saved value.
     traverseTextObjects(function(obj)
         local attr
         pcall(function() attr = obj:GetAttribute("__i18n_align") end)
-        if not attr then
-            pcall(function()
-                local name = obj.TextXAlignment and obj.TextXAlignment.Name
-                if name then
-                    obj:SetAttribute("__i18n_align", name)
-                    attr = name
-                end
-            end)
-        end
-        if not attr or attr == "Center" then return end
+        if not attr then return end
         pcall(function()
-            if rtl then
-                obj.TextXAlignment = Enum.TextXAlignment.Right
-            else
-                obj.TextXAlignment = Enum.TextXAlignment[attr] or Enum.TextXAlignment.Left
-            end
+            obj.TextXAlignment = Enum.TextXAlignment[attr] or Enum.TextXAlignment.Left
         end)
     end)
+end
+
+local function fitLocalizedText(obj)
+    -- Preserve authored font sizes. Set the native truncation policy on localized
+    -- text; Roblox applies it only when the text actually exceeds its own bounds.
+    -- This prevents spill/overlap without shrinking short labels or buttons.
+    pcall(function() obj.TextTruncate = Enum.TextTruncate.AtEnd end)
 end
 
 local function refreshAllText(oldReverse)
     oldReverse = oldReverse or state.reverse
     traverseTextObjects(function(obj)
         local old = obj.Text
-        local en = oldReverse[old]
+        local leading, core, trailing = old:match("^(%s*)(.-)(%s*)$")
+        local en
+        pcall(function() en = obj:GetAttribute("__i18n_source") end)
+        if type(en) ~= "string" or en == "" then
+            en = oldReverse[old] or (state.catalog[old] and old)
+            if not en and core and core ~= "" then
+                en = oldReverse[core] or (state.catalog[core] and core)
+            end
+            if en then pcall(function() obj:SetAttribute("__i18n_source", en) end) end
+        end
         if en then
             local newText = translateText(en)
+            if leading and core ~= old then newText = leading .. newText .. trailing end
             if newText ~= old then obj.Text = newText end
+            fitLocalizedText(obj)
         end
     end)
     for i = #state.dropdowns, 1, -1 do
@@ -290,6 +309,148 @@ local function refreshAllText(oldReverse)
     applyRTL()
 end
 
+-- Mini7 renders tab contents lazily. Translate new TextLabels/TextButtons on
+-- DescendantAdded and on their Text property changes; no polling or rescanning.
+local function translateNewTextObject(obj)
+    pcall(function()
+        if not (obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox")) then return end
+        if obj:GetAttribute("__i18n_no_refresh") == true then return end
+        local text = obj.Text
+        if type(text) ~= "string" or text == "" then return end
+        local key
+        pcall(function() key = obj:GetAttribute("__i18n_source") end)
+        local leading, core, trailing = text:match("^(%s*)(.-)(%s*)$")
+        if type(key) ~= "string" or key == "" then
+            key = state.reverse[text] or (state.catalog[text] and text)
+            if not key and core and core ~= "" then key = state.reverse[core] or (state.catalog[core] and core) end
+            if key then pcall(function() obj:SetAttribute("__i18n_source", key) end) end
+        end
+        if key then
+            local translated = translateText(key)
+            if leading and core ~= text then translated = leading .. translated .. trailing end
+            if translated ~= text then obj.Text = translated end
+            fitLocalizedText(obj)
+        end
+    end)
+end
+
+local function watchTextObject(obj)
+    local ok, isText = pcall(function() return obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") end)
+    if not ok or not isText then return end
+    state.textObjectConnections = state.textObjectConnections or setmetatable({}, { __mode = "k" })
+    if state.textObjectConnections[obj] then return end
+    local connected, connection = pcall(function()
+        return obj:GetPropertyChangedSignal("Text"):Connect(function()
+            task.defer(translateNewTextObject, obj)
+        end)
+    end)
+    if connected and connection then state.textObjectConnections[obj] = connection end
+    task.defer(translateNewTextObject, obj)
+end
+
+local function ensureLazyTextRefresh()
+    state.textConnections = state.textConnections or {}
+    for _, root in ipairs(getRoots()) do
+        if not state.textConnections[root] then
+            local ok, connection = pcall(function()
+                return root.DescendantAdded:Connect(watchTextObject)
+            end)
+            if ok and connection then state.textConnections[root] = connection end
+        end
+    end
+end
+
+local function restoreForeignUI(ourRoot)
+    local roots = {}
+    if gethui then pcall(function() table.insert(roots, gethui()) end) end
+    table.insert(roots, CoreGui)
+    pcall(function()
+        local lp = Players.LocalPlayer
+        if lp then table.insert(roots, lp:FindFirstChildOfClass("PlayerGui")) end
+    end)
+    local seen = {}
+    for _, root in ipairs(roots) do
+        if root and not seen[root] then
+            seen[root] = true
+            local ok, descendants = pcall(function() return root:GetDescendants() end)
+            if ok then
+                for _, obj in ipairs(descendants) do
+                    local isText = false
+                    pcall(function() isText = obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") end)
+                    if isText then
+                        local inside = false
+                        pcall(function() inside = ourRoot and obj:IsDescendantOf(ourRoot) end)
+                        if not inside then
+                            local source, align
+                            pcall(function() source = obj:GetAttribute("__i18n_source"); align = obj:GetAttribute("__i18n_align") end)
+                            if type(source) == "string" and source ~= "" then
+                                local text = obj.Text or ""
+                                local leading, _, trailing = text:match("^(%s*)(.-)(%s*)$")
+                                pcall(function() obj.Text = (leading or "") .. source .. (trailing or "") end)
+                            end
+                            if align then pcall(function() obj.TextXAlignment = Enum.TextXAlignment[align] or obj.TextXAlignment end) end
+                            if source then pcall(function() obj:SetAttribute("__i18n_source", nil) end) end
+                            if align then pcall(function() obj:SetAttribute("__i18n_align", nil) end) end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+function I18N.AttachWindow(win)
+    state.window = win
+    local root
+    pcall(function() root = win and (win.UI or win.ScreenGui) end)
+    -- Mini7 writes its page header directly during native tab selection. Watch
+    -- only this script-window title so it cannot fall back to English on clicks.
+    if state.titleConnection then pcall(function() state.titleConnection:Disconnect() end) end
+    local title
+    pcall(function() title = win and win.TextLabel_5 end)
+    if title and title.GetPropertyChangedSignal then
+        state.titleConnection = title:GetPropertyChangedSignal("Text"):Connect(function()
+            if state.titleRefreshing then return end
+            local current = title.Text
+            if type(current) ~= "string" or current == "" then return end
+            local source
+            pcall(function() source = title:GetAttribute("__i18n_source") end)
+            -- Native page selection can replace the title text while the source
+            -- attribute still belongs to the previous page. Resolve the new
+            -- visible text first; only fall back to the prior attribute if it is
+            -- not a known catalog key/translation.
+            source = state.reverse[current] or source or current
+            local translated = state.catalog[source]
+            if type(translated) == "string" and translated ~= current then
+                state.titleRefreshing = true
+                pcall(function() title:SetAttribute("__i18n_source", source); title.Text = translated end)
+                state.titleRefreshing = false
+            elseif type(source) == "string" then
+                pcall(function() title:SetAttribute("__i18n_source", source) end)
+            end
+        end)
+    end
+    -- Disconnect broad-root watchers left by an older runtime before narrowing scope.
+    for watchedRoot, connection in pairs(state.textConnections or {}) do
+        if watchedRoot ~= root then
+            pcall(function() connection:Disconnect() end)
+            state.textConnections[watchedRoot] = nil
+        end
+    end
+    for obj, connection in pairs(state.textObjectConnections or {}) do
+        local inside = false
+        pcall(function() inside = root and obj:IsDescendantOf(root) end)
+        if not inside then
+            pcall(function() connection:Disconnect() end)
+            state.textObjectConnections[obj] = nil
+        end
+    end
+    restoreForeignUI(root)
+    refreshAllText(state.reverse)
+    ensureLazyTextRefresh()
+    return win
+end
+
 function I18N.SetLanguage(code, skipSave)
     if not LANGS_BY_CODE[code] then code = "en" end
     if not state.enabled then code = "en" end
@@ -300,6 +461,7 @@ function I18N.SetLanguage(code, skipSave)
     rebuildReverse()
     if not skipSave then saveLang(code) end
     refreshAllText(oldReverse)
+    ensureLazyTextRefresh()
     if state.onLanguageChanged then task.spawn(state.onLanguageChanged, code, oldLang) end
     return code
 end
@@ -327,7 +489,7 @@ function I18N.ProtectOptions(list)
 end
 function I18N.MarkNoRefresh(obj) pcall(function() obj:SetAttribute("__i18n_no_refresh", true) end) end
 function I18N.MarkNoRTL(obj) pcall(function() obj:SetAttribute("__i18n_no_rtl", true) end) end
-function I18N.Refresh() refreshAllText(state.reverse) end
+function I18N.Refresh() refreshAllText(state.reverse); ensureLazyTextRefresh() end
 function I18N.ResetLanguage()
     clearSavedLang()
     return I18N.SetLanguage("en", true)
@@ -596,8 +758,11 @@ local function wrapCategory(category)
     local originalAddTab = category.AddTab
     if type(originalAddTab) == "function" then
         category.AddTab = function(self, name, ...)
+            local originalName = name
             if type(name) == "string" then name = translateText(name) end
-            return wrapTab(originalAddTab(self, name, ...))
+            local tab = originalAddTab(self, name, ...)
+            if tab and type(originalName) == "string" then tab._i18nOriginalName = originalName end
+            return wrapTab(tab)
         end
     end
     return category
@@ -617,6 +782,7 @@ local function wrapWindow(win)
         if type(orig) == "function" then
             win[name] = function(self, ...)
                 local args = table.pack(...)
+                local originalFirst = args[1]
                 if spec.fields and args.n >= 1 and type(args[1]) == "table" then
                     args[1] = translateConfig(args[1], spec.fields)
                 elseif spec.positional then
@@ -626,9 +792,40 @@ local function wrapWindow(win)
                 end
                 local result = orig(self, table.unpack(args, 1, args.n))
                 if result and spec.wrapCategory then wrapCategory(result) end
-                if spec.wrapResult and result then wrapTab(result) end
+                if spec.wrapResult and result then
+                    if type(originalFirst) == "string" and result._i18nOriginalName == nil then
+                        result._i18nOriginalName = originalFirst
+                    end
+                    wrapTab(result)
+                end
                 return result
             end
+        end
+    end
+    local originalSelectTab = win.SelectTab
+    if type(originalSelectTab) == "function" then
+        win.SelectTab = function(self, tab, button, ...)
+            local currentName = tab and tab.Name
+            local sourceName = tab and (tab._i18nOriginalName or (type(currentName) == "string" and state.reverse[currentName]) or currentName)
+            local translatedName
+            if tab and type(sourceName) == "string" then
+                tab._i18nOriginalName = sourceName
+                translatedName = translateText(sourceName)
+                tab.Name = translatedName
+            end
+            local result = originalSelectTab(self, tab, button, ...)
+            if self.TextLabel_5 and type(sourceName) == "string" then
+                pcall(function()
+                    self.TextLabel_5:SetAttribute("__i18n_source", sourceName)
+                    self.TextLabel_5.Text = translatedName or translateText(sourceName)
+                end)
+            end
+            -- Mini7's native SelectTab writes the raw tab name into TextLabel_5.
+            -- Re-run the scoped refresh after that write so page headers and any
+            -- lazily-created labels follow the selected locale on every tab switch.
+            refreshAllText(state.reverse)
+            ensureLazyTextRefresh()
+            return result
         end
     end
     return win
@@ -724,16 +921,20 @@ function I18N.ShowPicker(gui, opts, window)
     opts = opts or {}
     if not state.enabled or opts.Trans == false or state.pickerOpen then return state.lang end
     state.pickerOpen = true
-    if gui and window and type(gui.CreateLanguagePicker) == "function" then
+    if gui and type(gui.CreateLanguagePicker) == "function" then
         local langOptions = {}
         for _, lang in ipairs(LANGS) do
             table.insert(langOptions, { Code = lang.code, Name = lang.name })
         end
         local native = gui.CreateLanguagePicker(window, {
+            ThemeName = opts.Theme,
             Languages = langOptions,
-            Selected = { Code = "en", Name = "English" },
+            Selected = (function()
+                local current = LANGS_BY_CODE[state.lang] or LANGS_BY_CODE.en
+                return { Code = current.code, Name = current.name }
+            end)(),
             Title = I18N.TranslateFor("en", "Select a language"),
-            Subtitle = I18N.TranslateFor("en", "You can always change it later"),
+            Subtitle = "You can always change it later (UI settings -> Language)",
             ContinueText = I18N.TranslateFor("en", "Continue") .. "  ›",
             OnSelect = function(lang)
                 I18N.SetLanguage((lang and lang.Code) or "en")
@@ -742,7 +943,7 @@ function I18N.ShowPicker(gui, opts, window)
         })
         if native then return native end
     end
-    local selected = LANGS_BY_CODE.en
+    local selected = LANGS_BY_CODE[state.lang] or LANGS_BY_CODE.en
     local chosen, expanded = false, false
 
     local screen = Instance.new("ScreenGui")
@@ -780,11 +981,11 @@ function I18N.ShowPicker(gui, opts, window)
 
     local title=Instance.new("TextLabel"); title.Name="Title"; title.BackgroundTransparency=1
     title.Position=UDim2.new(0,60,0,19); title.Size=UDim2.new(1,-80,0,32)
-    title.Font=Enum.Font.GothamMedium; title.Text=I18N.TranslateFor(selected.code,"Select a language")
+    title.Font=Enum.Font.GothamMedium; title.Text="Select a language"
     title.TextColor3=Color3.fromRGB(248,248,248); title.TextSize=22; title.TextXAlignment=Enum.TextXAlignment.Left; title.Parent=panel
     local subtitle=Instance.new("TextLabel"); subtitle.Name="Subtitle"; subtitle.BackgroundTransparency=1
     subtitle.Position=UDim2.new(0,20,0,57); subtitle.Size=UDim2.new(1,-40,0,24)
-    subtitle.Font=Enum.Font.Gotham; subtitle.Text=I18N.TranslateFor(selected.code,"You can always change it later")
+    subtitle.Font=Enum.Font.Gotham; subtitle.Text="You can always change it later (UI settings -> Language)"
     subtitle.TextColor3=Color3.fromRGB(157,157,161); subtitle.TextSize=14; subtitle.TextXAlignment=Enum.TextXAlignment.Left; subtitle.Parent=panel
 
     local choice=Instance.new("TextButton"); choice.Name="LanguageChoice"; choice.Position=UDim2.new(0,18,0,96)
